@@ -267,6 +267,9 @@
     }
     
     [self registerBackgroundTask];
+#if TARGET_OS_MACCATALYST
+    [CatalystModalDismissal install];
+#endif
 
     return YES;
 }
@@ -922,7 +925,17 @@
                 screenSize = UIScreen.mainScreen.bounds.size;
             }
             BOOL isLandscape = screenSize.width > screenSize.height;
+#if TARGET_OS_MACCATALYST
+            // On Mac, use a minimum width threshold instead of just aspect ratio.
+            // Below 900pt the sidebar should auto-hide to overlay mode.
+            BOOL isTooNarrow = screenSize.width < 900;
+            if (isTooNarrow) {
+                self.splitViewController.preferredSplitBehavior = UISplitViewControllerSplitBehaviorOverlay;
+                self.splitViewController.preferredDisplayMode = UISplitViewControllerDisplayModeSecondaryOnly;
+            } else if (isLandscape) {
+#else
             if (isLandscape) {
+#endif
                 self.splitViewController.preferredSplitBehavior = UISplitViewControllerSplitBehaviorTile;
                 self.splitViewController.preferredDisplayMode = UISplitViewControllerDisplayModeTwoBesideSecondary;
                 if (!self.splitViewController.isCollapsed) {
@@ -1417,9 +1430,9 @@
         sheet.preferredCornerRadius = 12.0;
 
         [navController presentViewController:askAINavController animated:YES completion:^{
-            // Add tap gesture to container view to dismiss on tap outside sheet
+            // Add tap gesture to container view to dismiss on tap outside sheet (iOS only)
             UIView *containerView = askAINavController.presentationController.containerView;
-            if (containerView) {
+            if (containerView && !self.isMac) {
                 UITapGestureRecognizer *tapToDismiss = [[UITapGestureRecognizer alloc]
                     initWithTarget:self
                     action:@selector(dismissAskAIOnTap:)];
@@ -1523,6 +1536,9 @@
 
 - (void)dismissAskAIOnTap:(UITapGestureRecognizer *)gesture {
     UIViewController *presentedVC = self.feedsNavigationController.presentedViewController;
+    if (!presentedVC) {
+        presentedVC = self.splitViewController.presentedViewController;
+    }
     if (presentedVC) {
         [presentedVC dismissViewControllerAnimated:YES completion:nil];
     }
