@@ -224,6 +224,10 @@ class Feed(models.Model):
             "http://newsletter:"
         )
 
+    @property
+    def is_webfeed(self):
+        return self.feed_address.startswith("webfeed:")
+
     def canonical(self, full=False, include_favicon=True):
         feed = {
             "id": self.pk,
@@ -235,7 +239,7 @@ class Feed(models.Model):
             "updated_seconds_ago": seconds_timesince(self.last_update),
             "fs_size_bytes": self.fs_size_bytes,
             "archive_count": self.archive_count,
-            "last_story_date": self.last_story_date,
+            "last_story_date": self.last_story_date.isoformat() if self.last_story_date else None,
             "last_story_seconds_ago": seconds_timesince(self.last_story_date),
             "stories_last_month": self.stories_last_month,
             "average_stories_per_month": self.average_stories_per_month,
@@ -243,6 +247,7 @@ class Feed(models.Model):
             "subs": self.num_subscribers,
             "is_push": self.is_push,
             "is_newsletter": self.is_newsletter,
+            "is_webfeed": self.is_webfeed,
             "fetched_once": self.fetched_once,
             "search_indexed": self.search_indexed,
             "discover_indexed": self.discover_indexed,
@@ -364,7 +369,7 @@ class Feed(models.Model):
         min_subscribers = 1
         if settings.DEBUG:
             min_subscribers = 0
-        if self.num_subscribers > min_subscribers and not self.branch_from_feed and not self.is_newsletter:
+        if self.num_subscribers > min_subscribers and not self.branch_from_feed and not self.is_newsletter and not self.is_webfeed:
             SearchFeed.index(
                 feed_id=self.pk,
                 title=self.feed_title,
@@ -427,12 +432,10 @@ class Feed(models.Model):
 
     @classmethod
     def autocomplete(cls, prefix, limit=5):
-        # Fast text search first
-        results = SearchFeed.query(prefix, max_results=limit)
-
-        # Fall back to hybrid (semantic) search if no text results
-        if not results:
-            results = SearchFeed.hybrid_query(prefix, max_results=limit)
+        # Use hybrid search to combine text matching with semantic similarity
+        # This returns both exact matches (e.g., "cooking" in title) and
+        # semantically related feeds (e.g., "smitten kitchen" for "cooking")
+        results = SearchFeed.hybrid_query(prefix, max_results=limit)
 
         feed_ids = [result["_source"]["feed_id"] for result in results[:limit]]
         return feed_ids
@@ -519,6 +522,13 @@ class Feed(models.Model):
                 return cls.objects.get(feed_address=url)
             except cls.MultipleObjectsReturned:
                 return cls.objects.filter(feed_address=url)[0]
+        if url and url.startswith("webfeed:"):
+            try:
+                return cls.objects.get(feed_address=url)
+            except cls.MultipleObjectsReturned:
+                return cls.objects.filter(feed_address=url)[0]
+            except cls.DoesNotExist:
+                return None
         if url and re.match("(https?://)?twitter.com/\w+/?", url):
             without_rss = True
         if url and re.match(r"(https?://)?(www\.)?facebook.com/\w+/?$", url):
@@ -1479,6 +1489,8 @@ class Feed(models.Model):
 
         if self.is_newsletter:
             feed = self.update_newsletter_icon()
+        elif self.is_webfeed:
+            feed = self.update_webfeed()
         else:
             disp = feed_fetcher.Dispatcher(options, 1)
             disp.add_jobs([[self.pk]])
@@ -1508,6 +1520,28 @@ class Feed(models.Model):
 
         icon_importer = IconImporter(self)
         icon_importer.save()
+
+        return self
+
+    def update_webfeed(self):
+        from utils.webfeed_fetcher import WebFeedFetcher
+
+        # Only fetch if at least one archive subscriber exists
+        if self.archive_subscribers <= 0:
+            logging.debug(
+                "   ---> [%-30s] ~FYWeb Feed: Skipping fetch, no archive subscribers"
+                % (self.log_title[:30],)
+            )
+            return self
+
+        fetcher = WebFeedFetcher(self)
+        fpf = fetcher.fetch()
+
+        if fpf:
+            from utils.feed_fetcher import ProcessFeed
+
+            processor = ProcessFeed(self.pk, fpf, {"verbose": False, "updates_off": False, "force": True})
+            processor.process()
 
         return self
 
@@ -1711,9 +1745,7 @@ class Feed(models.Model):
         # If there are no premium archive subscribers, don't index stories for discover.
         if discover_story_ids:
             if self.archive_subscribers and self.archive_subscribers > 0:
-                # IndexDiscoverStories.apply_async(
-                # Run immediately
-                IndexDiscoverStories.apply(
+                IndexDiscoverStories.apply_async(
                     kwargs=dict(story_ids=discover_story_ids),
                     queue="discover_indexer",
                     time_limit=settings.MAX_SECONDS_ARCHIVE_FETCH_SINGLE_FEED,
